@@ -4120,7 +4120,7 @@
             const canRetryFailed = !art.fullFetchFailedAt || (Date.now() - art.fullFetchFailedAt >= 10 * 60 * 1000);
             const shouldAutoFetch = siteAutoFull ? (!art.fullRichBlocks && canRetryFailed) : (!art.fullArticleFetched && canRetryFailed && looksTruncated);
 
-            if (art.fullFetchFailedAt && !art.fullRichBlocks && !art.aiSummarized && art.aiSummaryCache) {
+            if (aiAutoEnabled() && art.fullFetchFailedAt && !art.fullRichBlocks && !art.aiSummarized && art.aiSummaryCache) {
                 summarizeCurrentLinkWithGemini();
             } else if (shouldAutoFetch && !art.aiSummarized && navigator.onLine && art.link) {
                 fetchFullArticleWithReadability(art.id, !siteAutoFull);
@@ -4272,7 +4272,7 @@
             } catch (err) {
                 art.fullFetchFailedAt = Date.now();
                 if (!isAutoBackground) {
-                    showToast('Could not extract full page - trying AI summary', true);
+                    showToast(aiAutoEnabled() ? 'Could not extract full page - trying AI summary' : 'Could not extract full page - tap AI Summarize', true);
                 }
                 autoAiSummaryOnFullFailure(art);
             } finally {
@@ -4780,7 +4780,11 @@
             return { bullets, plainParas, richBlocks };
         }
 
+        // AI summaries are manual by default (tap the AI Summarize button). Set localStorage 'prism_ai_auto' = '1' to enable automatic ones.
+        function aiAutoEnabled() { return localStorage.getItem('prism_ai_auto') === '1'; }
+
         async function autoAiSummaryOnFullFailure(art) {
+            if (!aiAutoEnabled()) return;
             const keyToUse = (state.apiKey || '').trim();
             if (!keyToUse || !navigator.onLine || !art || art.aiSummarized || art.fullRichBlocks) return;
             if (art.aiSummaryCache) {
@@ -4805,7 +4809,7 @@
         let aiPrefetchRunning = false;
         async function prefetchAiSummariesInBackground() {
             if (aiPrefetchRunning || !navigator.onLine) return;
-            if (localStorage.getItem('prism_ai_prefetch') === '0') return;
+            if (!aiAutoEnabled()) return;
             const keyToUse = (state.apiKey || '').trim();
             if (!keyToUse) return;
             aiPrefetchRunning = true;
