@@ -86,6 +86,54 @@
             line-height: var(--line-height-scale);
         }
 
+        /* Lock page scroll while a modal is open (no background scrolling) */
+        html:has(#reader-modal.flex),
+        html:has(#reader-modal.flex) body,
+        html:has(#settings-modal.flex),
+        html:has(#settings-modal.flex) body {
+            overflow: hidden !important;
+            height: 100%;
+        }
+        #reader-scroll-body,
+        #settings-modal .overflow-y-auto {
+            overscroll-behavior: contain;
+            -webkit-overflow-scrolling: touch;
+        }
+
+        /* Summary page: text only, no images */
+        #reader-image-wrap,
+        #reader-content-paragraphs img,
+        #reader-content-paragraphs picture,
+        #reader-content-paragraphs figure,
+        #reader-content-paragraphs .summary-figure {
+            display: none !important;
+        }
+
+        /* Summary page: clean article layout */
+        #reader-content-paragraphs {
+            max-width: 42rem;
+            margin-left: auto;
+            margin-right: auto;
+            line-height: 1.75;
+            overflow-wrap: anywhere;
+            hyphens: auto;
+        }
+        #reader-content-paragraphs > * + * { margin-top: 0.95rem; }
+        #reader-content-paragraphs p { margin: 0; }
+        #reader-content-paragraphs ul,
+        #reader-content-paragraphs ol {
+            padding-left: 1.25rem;
+            margin-top: 0.6rem;
+            list-style: disc;
+        }
+        #reader-content-paragraphs ol { list-style: decimal; }
+        #reader-content-paragraphs li + li { margin-top: 0.35rem; }
+        #reader-content-paragraphs .summary-heading { margin-top: 1.6rem; margin-bottom: 0.2rem; }
+        #reader-content-paragraphs blockquote { margin: 1.1rem 0; }
+        #reader-content-paragraphs table { display: block; max-width: 100%; overflow-x: auto; }
+        #reader-content-paragraphs pre { overflow-x: auto; max-width: 100%; }
+        #reader-highlights-box { max-width: 42rem; margin-left: auto; margin-right: auto; width: 100%; }
+
         /* Website-Like & Feeder Reader Formatting (Headings, Link Highlights, Text Highlights, Figures, Tables) */
         .summary-heading {
             font-family: var(--en-heading-font), var(--ta-font), sans-serif;
@@ -1105,6 +1153,7 @@
             myStockSymbols: [],
             keywords: [],
             autoFullArticleSites: {},
+            autoFullOffSites: {},
             articles: [],
             specialArticles: [],
             specialCacheByTab: { portfolio: [], mystocks: [], keywords: [] },
@@ -1758,6 +1807,8 @@
 
                 const savedAutoFull = localStorage.getItem('prism_auto_full_sites');
                 state.autoFullArticleSites = savedAutoFull ? JSON.parse(savedAutoFull) : {};
+                const savedAutoFullOff = localStorage.getItem('prism_auto_full_off_sites');
+                state.autoFullOffSites = savedAutoFullOff ? JSON.parse(savedAutoFullOff) : {};
 
                 const savedPort = localStorage.getItem('prism_db_portfolio');
                 state.portfolioSymbols = savedPort ? JSON.parse(savedPort) : ['RELIANCE', 'TCS', 'INFY', 'HDFCBANK'];
@@ -3097,7 +3148,7 @@
         function prefetchFullArticlesInBackground() {
             if (!navigator.onLine) return;
             const visibleList = getFilteredArticles();
-            const isEligible = (a) => a && a.link && !a.fullArticleFetched && !activePrefetchIds.has(a.id) &&
+            const isEligible = (a) => a && a.link && !a.fullArticleFetched && !activePrefetchIds.has(a.id) && isSiteAutoFullArticleEnabled(a.source) &&
                 (!a.fullFetchFailedAt || (Date.now() - a.fullFetchFailedAt >= 10 * 60 * 1000));
 
             const topVisible = visibleList.filter(isEligible).slice(0, 12);
@@ -3105,7 +3156,7 @@
             const restCandidates = [...visibleList, ...state.articles]
                 .filter(a => isEligible(a) && !topIds.has(a.id))
                 .sort((a, b) => (isSiteAutoFullArticleEnabled(b.source) ? 1 : 0) - (isSiteAutoFullArticleEnabled(a.source) ? 1 : 0))
-                .slice(0, 16);
+                .slice(0, 30);
 
             const runBatch = async (list, concurrency = 2) => {
                 if (list.length === 0) return;
@@ -3132,6 +3183,7 @@
             };
 
             runBatch(topVisible, 2).then(() => {
+                prefetchAiSummariesInBackground();
                 if (restCandidates.length === 0) return;
                 const scheduleIdle = window.requestIdleCallback || ((cb) => setTimeout(cb, 800));
                 scheduleIdle(() => {
@@ -3146,19 +3198,21 @@
 
         function isSiteAutoFullArticleEnabled(sourceName) {
             const key = getSiteFullArticleKey(sourceName);
-            return Boolean(key && state.autoFullArticleSites && state.autoFullArticleSites[key]);
+            // Default ON for every site unless the user turned it OFF for that site
+            return Boolean(key && !(state.autoFullOffSites && state.autoFullOffSites[key]));
         }
 
         function setSiteAutoFullArticlePreference(sourceName, enabled) {
             const key = getSiteFullArticleKey(sourceName);
             if (!key) return;
+            if (!state.autoFullOffSites) state.autoFullOffSites = {};
             if (enabled) {
-                state.autoFullArticleSites[key] = true;
+                delete state.autoFullOffSites[key];
             } else {
-                delete state.autoFullArticleSites[key];
+                state.autoFullOffSites[key] = true;
             }
             try {
-                localStorage.setItem('prism_auto_full_sites', JSON.stringify(state.autoFullArticleSites));
+                localStorage.setItem('prism_auto_full_off_sites', JSON.stringify(state.autoFullOffSites));
             } catch (_) {}
         }
 
@@ -4064,9 +4118,11 @@
             const rawLen = (art.paragraphs || []).join(' ').length;
             const looksTruncated = rawLen < 900 || /(\.\.\.|\u2026|read more|continue reading)$/i.test(art.excerpt || '');
             const canRetryFailed = !art.fullFetchFailedAt || (Date.now() - art.fullFetchFailedAt >= 10 * 60 * 1000);
-            const shouldAutoFetch = siteAutoFull ? !art.fullRichBlocks : (!art.fullArticleFetched && canRetryFailed && looksTruncated);
+            const shouldAutoFetch = siteAutoFull ? (!art.fullRichBlocks && canRetryFailed) : (!art.fullArticleFetched && canRetryFailed && looksTruncated);
 
-            if (shouldAutoFetch && !art.aiSummarized && navigator.onLine && art.link) {
+            if (art.fullFetchFailedAt && !art.fullRichBlocks && !art.aiSummarized && art.aiSummaryCache) {
+                summarizeCurrentLinkWithGemini();
+            } else if (shouldAutoFetch && !art.aiSummarized && navigator.onLine && art.link) {
                 fetchFullArticleWithReadability(art.id, !siteAutoFull);
             }
         }
@@ -4216,8 +4272,9 @@
             } catch (err) {
                 art.fullFetchFailedAt = Date.now();
                 if (!isAutoBackground) {
-                    showToast('Could not extract full page from this site', true);
+                    showToast('Could not extract full page - trying AI summary', true);
                 }
+                autoAiSummaryOnFullFailure(art);
             } finally {
                 if (!isAutoBackground && btn && lbl) {
                     btn.disabled = false;
@@ -4263,7 +4320,7 @@
                 for (let attempt = 0; attempt < 2; attempt++) {
                     try {
                         const res = await fetch(`${customProxy}?url=${encodeURIComponent(url)}`, {
-                            signal: AbortSignal.timeout(9500)
+                            signal: AbortSignal.timeout(7000)
                         });
                         if (res.ok) {
                             const txt = await validateHtml(await res.text());
@@ -4275,34 +4332,32 @@
             }
 
             const proxyFetchers = [
-                () => fetch(`https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(9500) })
+                () => fetch(`https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(7000) })
                     .then(r => r.ok ? r.text() : Promise.reject())
                     .then(validateHtml),
-                () => fetch(`https://corsproxy.io/?url=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(9500) })
+                () => fetch(`https://corsproxy.io/?url=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(7000) })
                     .then(r => r.ok ? r.text() : Promise.reject())
                     .then(validateHtml),
-                () => fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(9500) })
+                () => fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(7000) })
                     .then(r => r.ok ? r.text() : Promise.reject())
                     .then(validateHtml),
-                () => fetch(`https://thingproxy.freeboard.io/fetch/${url}`, { signal: AbortSignal.timeout(9500) })
+                () => fetch(`https://thingproxy.freeboard.io/fetch/${url}`, { signal: AbortSignal.timeout(7000) })
                     .then(r => r.ok ? r.text() : Promise.reject())
                     .then(validateHtml),
-                () => fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(9500) })
+                () => fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(7000) })
                     .then(r => r.ok ? r.json() : Promise.reject())
                     .then(d => validateHtml(d.contents))
             ];
 
+            // Race all proxies at once; first valid page wins
             for (let attempt = 0; attempt < 2; attempt++) {
-                for (let i = 0; i < proxyFetchers.length; i += 2) {
-                    const batch = proxyFetchers.slice(i, i + 2).map(fn => fn());
-                    try {
-                        const txt = await Promise.any(batch);
-                        if (txt) {
-                            rawPageHtmlCache.set(url, { data: txt, ts: Date.now() });
-                            return txt;
-                        }
-                    } catch (_) {}
-                }
+                try {
+                    const txt = await Promise.any(proxyFetchers.map(fn => fn()));
+                    if (txt) {
+                        rawPageHtmlCache.set(url, { data: txt, ts: Date.now() });
+                        return txt;
+                    }
+                } catch (_) {}
             }
             return '';
         }
@@ -4342,12 +4397,15 @@
             for (let attempt = 0; attempt < 2; attempt++) {
                 try {
                     const jinaUrl = `https://r.jina.ai/${url}`;
+                    // 2nd attempt uses Jina's real-browser engine, which gets past most 403 blocks (slower)
+                    const jinaHeaders = {
+                        'Accept': 'text/plain',
+                        'X-Remove-Selector': 'nav, header, footer, aside, .navbar, .menu, .mega-menu, .sidebar, .breadcrumb, .related-articles, .comments, .advertisement'
+                    };
+                    if (attempt === 1) jinaHeaders['X-Engine'] = 'browser';
                     const res = await fetch(jinaUrl, {
-                        headers: {
-                            'Accept': 'text/plain',
-                            'X-Remove-Selector': 'nav, header, footer, aside, .navbar, .menu, .mega-menu, .sidebar, .breadcrumb, .related-articles, .comments, .advertisement'
-                        },
-                        signal: AbortSignal.timeout(9500)
+                        headers: jinaHeaders,
+                        signal: AbortSignal.timeout(attempt === 1 ? 20000 : 9500)
                     });
                     if (!res.ok) continue;
                     const md = await res.text();
@@ -4576,25 +4634,25 @@
                 } else {
                     tokens.push(formatBilingualText(cleanLabel));
                 }
-                return `__TOK_${idx}__`;
+                return `\uE000${idx}\uE001`;
             });
 
             working = working.replace(/==([^=]+)==/g, (_, marked) => {
                 const idx = tokens.length;
                 tokens.push(`<mark class="summary-mark">${formatBilingualText(stripMarkdownToCleanText(marked))}</mark>`);
-                return `__TOK_${idx}__`;
+                return `\uE000${idx}\uE001`;
             });
 
             working = working.replace(/\*\*([^*]+)\*\*/g, (_, bolded) => {
                 const idx = tokens.length;
                 tokens.push(`<strong class="summary-strong">${formatBilingualText(stripMarkdownToCleanText(bolded))}</strong>`);
-                return `__TOK_${idx}__`;
+                return `\uE000${idx}\uE001`;
             });
 
             working = working.replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,!?;:]|$)/g, (_, pre, it) => {
                 const idx = tokens.length;
                 tokens.push(`${pre}<em class="italic">${formatBilingualText(it)}</em>`);
-                return `__TOK_${idx}__`;
+                return `\uE000${idx}\uE001`;
             });
 
             working = working.replace(/(\*\*\*|\*\*|___|__|==|`)/g, '');
@@ -4602,7 +4660,7 @@
             let escaped = highlightKeyTermsInPlainText(formatBilingualText(working));
 
             tokens.forEach((htmlTok, idx) => {
-                escaped = escaped.replace(`__TOK_${idx}__`, htmlTok);
+                escaped = escaped.split(`\uE000${idx}\uE001`).join(htmlTok);
             });
 
             return escaped;
@@ -4660,6 +4718,117 @@
             throw new Error(lastError);
         }
 
+        async function generateAiSummaryData(art, keyToUse, opts = {}) {
+        // Keep the original feed text so re-summarizing never uses an old AI summary as its source
+        if (!art.origParagraphs) art.origParagraphs = art.paragraphs || [];
+
+        let contextBlock = '';
+        const haveFull = art.fullParagraphs && art.fullParagraphs.join(' ').length > 300;
+        if (haveFull) {
+            contextBlock = `\n\nArticle Content:\n${art.fullParagraphs.join('\n').slice(0, 8000)}`;
+        } else if (opts.skipFetch) {
+            contextBlock = `\n\nArticle Content:\n${(art.origParagraphs || art.paragraphs || []).join('\n').slice(0, 8000)}`;
+        } else {
+            let extracted = { richSnapshot: '' };
+            try { extracted = await fetchWebpageStructuredDataViaProxy(art.link); } catch (_) {}
+            if (extracted.richSnapshot && extracted.richSnapshot.length > 300) {
+                contextBlock = `\n\nExtracted website structure & links:\n${extracted.richSnapshot}`;
+            } else {
+                let readerParas = null;
+                try {
+                    const r = await fetchViaHeadlessReaderProxy(unwrapRedirectArticleUrl(art.link));
+                    if (r && r.paragraphs && r.paragraphs.join(' ').length > 300) readerParas = r.paragraphs;
+                } catch (_) {}
+                const fallbackParas = readerParas || art.origParagraphs || art.paragraphs || [];
+                contextBlock = `\n\nArticle Content:\n${fallbackParas.join('\n').slice(0, 8000)}`;
+            }
+        }
+
+        const prompt = `Create a structured, easy-to-read summary of "${art.title}" from ${art.source} (${art.link}) that closely matches the website's layout and highlights:
+1. Start with 3 concise key takeaway bullets (each starting with "- ").
+2. Organize the main summary into 2 to 4 clear sections using "## Section Heading" matching the story's sections.
+3. Inside paragraphs, use ==double equals== to highlight crucial numbers, dates, or turning points, **double asterisks** for key names/terms, and [Link Text](https://...) to preserve any important referenced links from the article.${contextBlock}`;
+
+        const reply = await callGeminiWithFallback(keyToUse, prompt, Boolean(opts.forceSearch) || contextBlock.length < 1500);
+
+        const lines = reply.split('\n').map(l => l.trim()).filter(Boolean);
+        const bullets = [];
+        const plainParas = [];
+        const richBlocks = [];
+
+        lines.forEach(line => {
+            if (/^[-*•]\s+/.test(line)) {
+                const cleanBullet = line.replace(/^[-*•]\s+/, '');
+                bullets.push(cleanBullet.replace(/==|\*\*|\[([^\]]+)\]\([^)]+\)/g, (_, lbl) => lbl || ''));
+                if (plainParas.length > 0) {
+                    richBlocks.push(`<div class="flex items-start gap-2"><span class="text-violet-500 font-extrabold mt-0.5">•</span><div>${formatInlineRichMarkdown(cleanBullet, art.link)}</div></div>`);
+                }
+            } else if (/^#{1,4}\s+/.test(line)) {
+                const hText = line.replace(/^#{1,4}\s+/, '').replace(/==|\*\*/g, '');
+                plainParas.push(hText);
+                richBlocks.push(`<h3 class="summary-heading">${formatBilingualText(hText)}</h3>`);
+            } else if (/^>\s+/.test(line)) {
+                const qText = line.replace(/^>\s+/, '');
+                plainParas.push(qText.replace(/==|\*\*/g, ''));
+                richBlocks.push(`<blockquote class="summary-quote">${formatInlineRichMarkdown(qText, art.link)}</blockquote>`);
+            } else {
+                const cleanPlain = line.replace(/==|\*\*/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+                plainParas.push(cleanPlain);
+                richBlocks.push(`<p>${formatInlineRichMarkdown(line, art.link)}</p>`);
+            }
+        });
+            return { bullets, plainParas, richBlocks };
+        }
+
+        async function autoAiSummaryOnFullFailure(art) {
+            const keyToUse = (state.apiKey || '').trim();
+            if (!keyToUse || !navigator.onLine || !art || art.aiSummarized || art.fullRichBlocks) return;
+            if (art.aiSummaryCache) {
+                if (state.currentReaderId === art.id) summarizeCurrentLinkWithGemini();
+                return;
+            }
+            if (art.aiPrefetchFailedAt && Date.now() - art.aiPrefetchFailedAt < 60 * 60 * 1000) return;
+            // Limit background fallbacks per session to protect API quota (open article always allowed)
+            if (state.currentReaderId !== art.id) {
+                if (window.__aiFallbackCount >= 5) return;
+                window.__aiFallbackCount = (window.__aiFallbackCount || 0) + 1;
+            }
+            try {
+                art.aiSummaryCache = await generateAiSummaryData(art, keyToUse, { skipFetch: true, forceSearch: true });
+                saveCachedArticles();
+                if (state.currentReaderId === art.id && !art.aiSummarized) summarizeCurrentLinkWithGemini();
+            } catch (_) {
+                art.aiPrefetchFailedAt = Date.now();
+            }
+        }
+
+        let aiPrefetchRunning = false;
+        async function prefetchAiSummariesInBackground() {
+            if (aiPrefetchRunning || !navigator.onLine) return;
+            if (localStorage.getItem('prism_ai_prefetch') === '0') return;
+            const keyToUse = (state.apiKey || '').trim();
+            if (!keyToUse) return;
+            aiPrefetchRunning = true;
+            try {
+                const list = getFilteredArticles()
+                    .filter(a => a && a.link && !a.aiSummarized && !a.aiSummaryCache &&
+                        (!a.aiPrefetchFailedAt || Date.now() - a.aiPrefetchFailedAt > 60 * 60 * 1000))
+                    .slice(0, 5);
+                for (const art of list) {
+                    try {
+                        art.aiSummaryCache = await generateAiSummaryData(art, keyToUse);
+                        saveCachedArticles();
+                    } catch (_) {
+                        art.aiPrefetchFailedAt = Date.now();
+                        break; // stop on first failure to protect API quota
+                    }
+                    await new Promise(r => setTimeout(r, 1500));
+                }
+            } finally {
+                aiPrefetchRunning = false;
+            }
+        }
+
         async function summarizeCurrentLinkWithGemini() {
             const art = findArticleById(state.currentReaderId);
             if (!art) return;
@@ -4689,44 +4858,9 @@
                     statusEl.classList.add('hidden');
                 }
 
-                const extracted = await fetchWebpageStructuredDataViaProxy(art.link);
-                const contextBlock = extracted.richSnapshot
-                    ? `\n\nExtracted website structure & links:\n${extracted.richSnapshot}`
-                    : `\n\nArticle Content:\n${((art.fullParagraphs && art.fullParagraphs.length > 0) ? art.fullParagraphs : (art.paragraphs || [])).join('\n')}`;
-
-                const prompt = `Create a structured, easy-to-read summary of "${art.title}" from ${art.source} (${art.link}) that closely matches the website's layout and highlights:
-1. Start with 3 concise key takeaway bullets (each starting with "- ").
-2. Organize the main summary into 2 to 4 clear sections using "## Section Heading" matching the story's sections.
-3. Inside paragraphs, use ==double equals== to highlight crucial numbers, dates, or turning points, **double asterisks** for key names/terms, and [Link Text](https://...) to preserve any important referenced links from the article.${contextBlock}`;
-
-                const reply = await callGeminiWithFallback(keyToUse, prompt, true);
-
-                const lines = reply.split('\n').map(l => l.trim()).filter(Boolean);
-                const bullets = [];
-                const plainParas = [];
-                const richBlocks = [];
-
-                lines.forEach(line => {
-                    if (/^[-*•]\s+/.test(line)) {
-                        const cleanBullet = line.replace(/^[-*•]\s+/, '');
-                        bullets.push(cleanBullet.replace(/==|\*\*|\[([^\]]+)\]\([^)]+\)/g, (_, lbl) => lbl || ''));
-                        if (plainParas.length > 0) {
-                            richBlocks.push(`<div class="flex items-start gap-2"><span class="text-violet-500 font-extrabold mt-0.5">•</span><div>${formatInlineRichMarkdown(cleanBullet, art.link)}</div></div>`);
-                        }
-                    } else if (/^#{1,4}\s+/.test(line)) {
-                        const hText = line.replace(/^#{1,4}\s+/, '').replace(/==|\*\*/g, '');
-                        plainParas.push(hText);
-                        richBlocks.push(`<h3 class="summary-heading">${formatBilingualText(hText)}</h3>`);
-                    } else if (/^>\s+/.test(line)) {
-                        const qText = line.replace(/^>\s+/, '');
-                        plainParas.push(qText.replace(/==|\*\*/g, ''));
-                        richBlocks.push(`<blockquote class="summary-quote">${formatInlineRichMarkdown(qText, art.link)}</blockquote>`);
-                    } else {
-                        const cleanPlain = line.replace(/==|\*\*/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
-                        plainParas.push(cleanPlain);
-                        richBlocks.push(`<p>${formatInlineRichMarkdown(line, art.link)}</p>`);
-                    }
-                });
+                const cached = art.aiSummaryCache;
+                const { bullets, plainParas, richBlocks } = cached || await generateAiSummaryData(art, keyToUse);
+                delete art.aiSummaryCache;
 
                 if (bullets.length > 0) art.highlights = bullets.slice(0, 4);
                 if (plainParas.length > 0) {
