@@ -1,4 +1,4 @@
-const CACHE_NAME = 'prismrss-pwa-v11';
+const CACHE_NAME = 'prismrss-pwa-v13';
 const APP_SHELL = [
   './',
   './index.html',
